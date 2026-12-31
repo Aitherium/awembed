@@ -18,7 +18,7 @@ import pytest
 PKG = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PKG))
 
-from awembed import (
+from awembed import (  # noqa: E402
     capture,
     cli,
     compare,
