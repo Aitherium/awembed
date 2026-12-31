@@ -29,15 +29,24 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-import torch
-import torch.nn.functional as nnf
+if TYPE_CHECKING:
+    import torch
 
 BASELINE_ID = "Qwen/Qwen3-Embedding-0.6B"
 
 
 def _log(msg: str) -> None:
     print(f"[eval] {msg}", flush=True)
+
+
+def _default_device() -> str:
+    try:
+        import torch
+    except ImportError:
+        return "cpu"
+    return "cuda" if torch.cuda.is_available() else "cpu"
 
 
 # --- pure metrics (no model) ----------------------------------------------------
@@ -62,6 +71,8 @@ def recall_at_k(q_vec: torch.Tensor, d_vec: torch.Tensor, gold: torch.Tensor,
 def evaluate(name: str, q_vec: torch.Tensor, d_vec: torch.Tensor, doc_index: dict,
              pairs: list[dict]) -> dict:
     """q_vec [N,d] aligned with pairs; d_vec [M,d] aligned with doc_index."""
+    import torch
+
     gold = torch.tensor([doc_index[p["positive"]] for p in pairs])
     negs = torch.tensor([[doc_index[n] for n in p["negatives"]] for p in pairs])
     s_pos = (q_vec * d_vec[gold]).sum(-1)
@@ -103,6 +114,7 @@ def eval_pairs(out: Path) -> tuple[list[dict], list[str], dict]:
 
 def teacher_vectors(out: Path, queries: list[str], docs: list[str]):
     """Reassemble Stage 1's sharded fp16 vectors for exactly these texts."""
+    import torch
     from safetensors.numpy import load_file
     tdir = out / "teacher"
 
@@ -146,6 +158,8 @@ def pool_last_token(hidden, attention_mask):
     """Qwen3-Embedding pools the LAST token. With left padding that is column -1
     for every row; with right padding fall back to each row's last attended
     index, so the contract holds under either tokenizer setting."""
+    import torch
+
     if bool(attention_mask[:, -1].all()):
         return hidden[:, -1]
     idx = attention_mask.sum(1) - 1
@@ -154,6 +168,9 @@ def pool_last_token(hidden, attention_mask):
 
 def encode_texts(tok, model, texts, max_len, batch, device, prefix=""):
     """No-grad, L2-normalized embeddings on CPU, in input order."""
+    import torch
+    import torch.nn.functional as nnf
+
     out = []
     model.eval()
     for i in range(0, len(texts), batch):
@@ -169,11 +186,15 @@ def tiny_student(tmp):
     """A REAL tokenizer + a 2-layer Qwen3 the size of a thumbnail, saved to
     `tmp` in the exact layout save_pretrained produces — so --self-test
     exercises the same load/pool/encode path as the 0.6B model, offline."""
+    import torch
     from tokenizers import Tokenizer, models, pre_tokenizers
     from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3Model
     vocab = {"[PAD]": 0, "[UNK]": 1, "[EOS]": 2}
-    for w in ("where is thing summary of neg the code live handled instruct given "
-              "a search question retrieve directory that answers it query").split():
+    for w in [
+        "where", "is", "thing", "summary", "of", "neg", "the", "code", "live", "handled",
+        "instruct", "given", "a", "search", "question", "retrieve", "directory", "that",
+        "answers", "it", "query",
+    ]:
         vocab.setdefault(w, len(vocab))
     for k in range(64):
         vocab.setdefault(str(k), len(vocab))
@@ -200,6 +221,7 @@ def load_int8(int8_dir, base_dir=None):
     ordinary fp32 model -- the artifact is a size deliverable, the runtime is
     plain fp32. Kept identical in the quantize and evaluate modules
     (asserted by test_embed_stage_scripts.py)."""
+    import torch
     from transformers import AutoConfig, AutoModel, AutoTokenizer
     int8_dir = Path(int8_dir)
     tok = AutoTokenizer.from_pretrained(str(int8_dir), padding_side="left")
@@ -234,6 +256,8 @@ def system_vectors(tok, model, device, queries, docs, max_len, batch):
 
 def run(out: Path, baseline: str, student_dir: Path, int8_dir: Path, device: str,
         max_len: int, batch: int, int8_floor: float) -> int:
+    import torch
+
     pairs, docs, doc_index = eval_pairs(out)
     queries = [p["query"] for p in pairs]
     _log(f"{len(pairs)} eval queries over {len(docs)} distinct eval docs")
@@ -285,6 +309,9 @@ def run(out: Path, baseline: str, student_dir: Path, int8_dir: Path, device: str
 def _self_test() -> int:
     """Metric arithmetic against hand-computed values, the gate in both
     directions, and a run() smoke on a thumbnail student (no baseline/int8)."""
+    import torch
+    import torch.nn.functional as nnf
+
     # hard-negative metrics: row0 beats all 3 -> p@1 hit, rr 1; row1 beaten by
     # two (0.6, 0.5) -> rr 1/3. p@1 = 0.5, mrr = (1 + 1/3) / 2.
     m = hard_negative_metrics(torch.tensor([0.9, 0.5]),
@@ -332,7 +359,7 @@ def main() -> int:
     ap.add_argument("--int8-floor", type=float, default=0.98)
     ap.add_argument("--max-len", type=int, default=256)
     ap.add_argument("--batch", type=int, default=64)
-    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--device", default=_default_device())
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     if args.self_test:

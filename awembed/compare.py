@@ -68,6 +68,8 @@ def load_jsonl(path: Path) -> list[dict]:
 def embed(url: str, texts: list[str], batch: int = _EMBED_BATCH) -> list[list[float]]:
     """POST to an OpenAI-shaped /v1/embeddings. Raises RuntimeError with the
     endpoint named -- a silent [] here would score 0.0 and read as a bad model."""
+    if batch < 1:
+        raise ValueError(f"batch must be >= 1, got {batch}")
     out: list[list[float]] = []
     for i in range(0, len(texts), batch):
         body = json.dumps({"input": texts[i:i + batch], "model": "x"}).encode()
@@ -76,8 +78,10 @@ def embed(url: str, texts: list[str], batch: int = _EMBED_BATCH) -> list[list[fl
         try:
             with urllib.request.urlopen(req, timeout=180) as resp:
                 data = json.loads(resp.read())
-        except urllib.error.URLError as exc:
+        except (urllib.error.URLError, ValueError, OSError) as exc:
             raise RuntimeError(f"{url} unreachable: {exc}") from exc
+        if type(data) is not dict:
+            raise RuntimeError(f"{url} returned non-object JSON payload")
         rows = sorted(data.get("data") or [], key=lambda r: r.get("index", 0))
         if len(rows) != min(batch, len(texts) - i):
             raise RuntimeError(f"{url} returned {len(rows)} vectors for "
@@ -92,18 +96,25 @@ def score(docs: list[dict], queries: list[dict],
     """Pure ranking math. `dims` truncates before scoring (Matryoshka exports, or
     the 256-d form a volunteer plane stores) -- truncation is re-normalised, never
     left unnormalised."""
+    if dims < 0:
+        raise ValueError(f"dims must be >= 0, got {dims}")
+    if len(doc_vecs) != len(docs) or len(query_vecs) != len(queries):
+        raise ValueError(
+            f"vector/row count mismatch: {len(doc_vecs)} vs {len(docs)} docs, "
+            f"{len(query_vecs)} vs {len(queries)} queries"
+        )
     if dims:
         doc_vecs = [l2(v[:dims]) for v in doc_vecs]
         query_vecs = [l2(v[:dims]) for v in query_vecs]
     doc_ids = [d["id"] for d in docs]
     known = set(doc_ids)
     rows, skipped = [], []
-    for q in queries:
+    for idx, q in enumerate(queries):
         gold = q["gold"]
         if gold not in known:
             skipped.append({"query": q["query"], "gold": gold})
             continue
-        qv = query_vecs[len(rows) + len(skipped)]
+        qv = query_vecs[idx]
         ranked = sorted(range(len(docs)), key=lambda j: cosine(qv, doc_vecs[j]), reverse=True)
         seen: list[str] = []
         for j in ranked:
@@ -125,6 +136,10 @@ def score(docs: list[dict], queries: list[dict],
 
 def compare(endpoints: dict[str, str], docs: list[dict], queries: list[dict],
             qprefix: dict[str, str], dprefix: dict[str, str], dims: int = 0) -> dict:
+    if dims < 0:
+        raise RuntimeError(f"dims must be >= 0, got {dims}")
+    if not docs or not queries:
+        raise RuntimeError("corpus and queries must both be non-empty")
     doc_texts = [d["text"] for d in docs]
     known = {d["id"] for d in docs}
     unmatched = {q["gold"] for q in queries if q["gold"] not in known}
@@ -150,8 +165,11 @@ def compare(endpoints: dict[str, str], docs: list[dict], queries: list[dict],
         if len(dv) != len(d_texts) or len(qv) != len(q_texts):
             raise RuntimeError(f"{name}: {len(dv)} vector(s) for {len(d_texts)} documents, "
                                f"{len(qv)} for {len(q_texts)} queries")
-        if len({len(v) for v in dv}) != 1:
-            raise RuntimeError(f"{name}: inconsistent vector length")
+        d_widths = {len(v) for v in dv}
+        q_widths = {len(v) for v in qv}
+        if len(d_widths) != 1 or len(q_widths) != 1 or d_widths != q_widths:
+            raise RuntimeError(f"{name}: inconsistent vector length (docs={sorted(d_widths)}, "
+                               f"queries={sorted(q_widths)})")
         if dims and len(dv[0]) < dims:
             raise RuntimeError(f"{name}: {len(dv[0])}-d vectors cannot be cut to {dims}")
         m, rows = score(docs, queries, dv, qv, dims)
@@ -186,7 +204,7 @@ def _self_test() -> int:
     assert [r["rank"] for r in rows] == [1, 2], rows
 
     # a gold id in no document is SKIPPED and counted, never scored as a miss
-    m2, rows2 = score(docs, queries + [{"query": "qx", "gold": "zz"}], doc_vecs, query_vecs[:2] + [[1, 0]])
+    m2, _rows2 = score(docs, queries + [{"query": "qx", "gold": "zz"}], doc_vecs, query_vecs[:2] + [[1, 0]])
     assert m2["n"] == 2 and m2["skipped"] == 1, m2
 
     # truncation re-normalises: 2-d cut of a 4-d vector must stay unit length

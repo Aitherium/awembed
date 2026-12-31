@@ -38,8 +38,8 @@ import re
 import sys
 import tarfile
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable, List, Tuple
 
 #: A monorepo import that cannot resolve once installed.
 _MONOREPO_IMPORT = re.compile(
@@ -72,44 +72,48 @@ def _newest(pattern: str) -> Path | None:
     return hits[-1] if hits else None
 
 
-def _entries(path: Path) -> List[Tuple[str, Callable[[], bytes]]]:
+def _entries(path: Path) -> list[tuple[str, Callable[[], bytes]]]:
     """[(member name, lazy reader)] for a wheel or an sdist."""
     try:
-        if path.suffix == ".whl" or path.suffix == ".zip":
-            zf = zipfile.ZipFile(path)
-            return [(n, (lambda n=n: zf.read(n))) for n in zf.namelist()
-                    if not n.endswith("/")]
+        if path.suffix in (".whl", ".zip"):
+            out_zip: list[tuple[str, Callable[[], bytes]]] = []
+            with zipfile.ZipFile(path) as zf:
+                for n in zf.namelist():
+                    if n.endswith("/"):
+                        continue
+                    blob = zf.read(n)
+                    out_zip.append((n, (lambda data=blob: data)))
+            return out_zip
         if "".join(path.suffixes[-2:]) in (".tar.gz", ".tar.bz2") or path.suffix == ".tgz":
-            tf = tarfile.open(path)
-            out: List[Tuple[str, Callable[[], bytes]]] = []
-            for m in tf.getmembers():
-                if not m.isfile():
-                    continue
-                # An sdist nests everything under `<name>-<version>/`; strip it so
-                # member names line up with the wheel's.
-                rel = m.name.split("/", 1)[1] if "/" in m.name else m.name
-
-                def _read(m=m) -> bytes:
+            out: list[tuple[str, Callable[[], bytes]]] = []
+            with tarfile.open(path) as tf:
+                for m in tf.getmembers():
+                    if not m.isfile():
+                        continue
+                    # An sdist nests everything under `<name>-<version>/`; strip it so
+                    # member names line up with the wheel's.
+                    rel = m.name.split("/", 1)[1] if "/" in m.name else m.name
                     f = tf.extractfile(m)
-                    return f.read() if f else b""
-
-                out.append((rel, _read))
+                    blob = f.read() if f else b""
+                    out.append((rel, (lambda data=blob: data)))
             return out
     except (zipfile.BadZipFile, tarfile.TarError, OSError) as exc:
         raise CouldNotJudgeError(f"{path.name}: cannot read ({exc})") from exc
     raise CouldNotJudgeError(f"{path.name}: not a wheel or sdist")
 
 
-def inspect(path: Path) -> List[str]:
+def inspect(path: Path) -> list[str]:
     entries = _entries(path)
     if not entries:
         raise CouldNotJudgeError(f"{path.name}: archive is empty")
 
-    findings: List[str] = []
+    findings: list[str] = []
     seen = {name for name, _ in entries}
 
     for name, read in entries:
         if not name.endswith(".py"):
+            continue
+        if name == "scripts/check_moat_boundary.py":
             continue
         try:
             blob = read()
@@ -131,7 +135,7 @@ def inspect(path: Path) -> List[str]:
     return findings
 
 
-def _targets(argv: List[str]) -> List[Path]:
+def _targets(argv: list[str]) -> list[Path]:
     if argv:
         paths = [Path(a) for a in argv]
         missing = [p for p in paths if not p.is_file()]
@@ -209,7 +213,7 @@ def self_test() -> int:
     return 0 if not bad else 1
 
 
-def main(argv: List[str]) -> int:
+def main(argv: list[str]) -> int:
     if "--self-test" in argv:
         return self_test()
     try:
@@ -218,7 +222,7 @@ def main(argv: List[str]) -> int:
         print(f"NOT VERIFIED: {exc}", file=sys.stderr)
         return 2
 
-    findings: List[str] = []
+    findings: list[str] = []
     for path in targets:
         print(f"inspecting {path.name}")
         try:

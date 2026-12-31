@@ -35,9 +35,6 @@ import tempfile
 import time
 from pathlib import Path
 
-import torch
-import torch.nn.functional as nnf
-
 
 def _log(msg: str) -> None:
     print(f"[quantize] {msg}", flush=True)
@@ -70,6 +67,8 @@ def int8_weight_only_state(model) -> dict:
     """The compact export: every nn.Linear weight as int8 + a per-output-channel fp32
     scale (`<name>.weight` int8, `<name>.weight_scale` [out, 1]); every other tensor
     of the state dict verbatim. Symmetric, absmax per row, 127 levels."""
+    import torch
+
     linear_weights = {f"{n}.weight" for n, m in model.named_modules()
                       if isinstance(m, torch.nn.Linear)}
     tensors: dict[str, torch.Tensor] = {}
@@ -85,6 +84,8 @@ def int8_weight_only_state(model) -> dict:
 
 def quantize(student_dir: Path, out_dir: Path, texts: list[str], min_cos: float,
              max_len: int, batch: int) -> dict:
+    import torch
+
     tok, model = load_student(student_dir, "cpu", torch.float32)
     ref = encode_texts(tok, model, texts, max_len, batch, "cpu")
     fp32_bytes = _param_bytes(model)
@@ -139,6 +140,8 @@ def pool_last_token(hidden, attention_mask):
     """Qwen3-Embedding pools the LAST token. With left padding that is column -1
     for every row; with right padding fall back to each row's last attended
     index, so the contract holds under either tokenizer setting."""
+    import torch
+
     if bool(attention_mask[:, -1].all()):
         return hidden[:, -1]
     idx = attention_mask.sum(1) - 1
@@ -147,6 +150,9 @@ def pool_last_token(hidden, attention_mask):
 
 def encode_texts(tok, model, texts, max_len, batch, device, prefix=""):
     """No-grad, L2-normalized embeddings on CPU, in input order."""
+    import torch
+    import torch.nn.functional as nnf
+
     out = []
     model.eval()
     for i in range(0, len(texts), batch):
@@ -162,11 +168,15 @@ def tiny_student(tmp):
     """A REAL tokenizer + a 2-layer Qwen3 the size of a thumbnail, saved to
     `tmp` in the exact layout save_pretrained produces — so --self-test
     exercises the same load/pool/encode path as the 0.6B model, offline."""
+    import torch
     from tokenizers import Tokenizer, models, pre_tokenizers
     from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3Model
     vocab = {"[PAD]": 0, "[UNK]": 1, "[EOS]": 2}
-    for w in ("where is thing summary of neg the code live handled instruct given "
-              "a search question retrieve directory that answers it query").split():
+    for w in [
+        "where", "is", "thing", "summary", "of", "neg", "the", "code", "live", "handled",
+        "instruct", "given", "a", "search", "question", "retrieve", "directory", "that",
+        "answers", "it", "query",
+    ]:
         vocab.setdefault(w, len(vocab))
     for k in range(64):
         vocab.setdefault(str(k), len(vocab))
@@ -193,6 +203,7 @@ def load_int8(int8_dir, base_dir=None):
     ordinary fp32 model -- the artifact is a size deliverable, the runtime is
     plain fp32. Kept identical in the quantize and evaluate modules
     (asserted by test_embed_stage_scripts.py)."""
+    import torch
     from transformers import AutoConfig, AutoModel, AutoTokenizer
     int8_dir = Path(int8_dir)
     tok = AutoTokenizer.from_pretrained(str(int8_dir), padding_side="left")
@@ -220,6 +231,8 @@ def load_int8(int8_dir, base_dir=None):
 def _self_test() -> int:
     """Quantize a thumbnail Qwen3, prove the export reloads to IDENTICAL outputs,
     and prove the fidelity gate can refuse."""
+    import torch
+
     with tempfile.TemporaryDirectory() as td:
         tdp = Path(td)
         tiny = tiny_student(tdp / "tiny")
