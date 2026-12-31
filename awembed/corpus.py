@@ -129,6 +129,7 @@ def _load_readings(path: Path) -> dict[str, str]:
 
 
 _TERM_CACHE: dict[tuple[str, int], list[str]] = {}
+_NAME_TERM_CACHE: dict[str, frozenset[str]] = {}
 
 
 def _distinctive_terms(reading: str, k: int = 4) -> list[str]:
@@ -156,13 +157,12 @@ def _distinctive_terms(reading: str, k: int = 4) -> list[str]:
 
 def _dir_name_terms(d: str) -> set[str]:
     """Term set of a dir NAME, memoised (called per (row, dir) pair)."""
-    key = ("name", d)
-    cached = _TERM_CACHE.get(key)
+    cached = _NAME_TERM_CACHE.get(d)
     if cached is None:
         cached = frozenset(terms_of(
             d.replace("/", " ").replace("-", " ").replace("_", " ")))
-        _TERM_CACHE[key] = cached
-    return set(cached)  # type: ignore[return-value]
+        _NAME_TERM_CACHE[d] = cached
+    return set(cached)
 
 
 def _ls_topicality_hard_negatives(question: str, target_dir: str,
@@ -202,6 +202,10 @@ def _reading_overlap_negatives(positive_reading: str, target_dir: str,
     return [d for _, d in scored[:k]]
 
 
+def _parent_of(rel: str) -> str:
+    return rel.rsplit("/", 1)[0] if "/" in rel else ""
+
+
 def _hard_negatives(question: str, target_dir: str, positive_reading: str,
                     all_dirs: list[str], readings: dict[str, str]) -> list[str]:
     """Name-term negatives first (the measured ls class); fill from reading
@@ -213,9 +217,9 @@ def _hard_negatives(question: str, target_dir: str, positive_reading: str,
         hn += [d for d in _reading_overlap_negatives(
             positive_reading, target_dir, readings) if d not in hn]
     if len(hn) < HARD_NEG_K:
-        parent = target_dir.rsplit("/", 1)[0]
+        parent = _parent_of(target_dir)
         hn += [d for d in all_dirs
-               if d != target_dir and d not in hn and d.rsplit("/", 1)[0] == parent]
+               if d != target_dir and d not in hn and _parent_of(d) == parent]
     return hn[:HARD_NEG_K]
 
 
@@ -258,7 +262,8 @@ def _load_ground_truth(path: Path | None) -> list[tuple[str, str]]:
     return pairs
 
 
-def build(readings_path: Path, out_path: Path, ground_truth_path: Path | None = None) -> int:
+def build(readings_path: Path, out_path: Path, ground_truth_path: Path | None = None,
+          min_queries: int = MIN_QUERIES) -> int:
     readings = _load_readings(readings_path)
     ground_truth = _load_ground_truth(ground_truth_path)
     all_dirs = sorted(readings)
@@ -297,8 +302,8 @@ def build(readings_path: Path, out_path: Path, ground_truth_path: Path | None = 
 
     # 3. gate
     failures: list[str] = []
-    if len(rows) < MIN_QUERIES:
-        failures.append(f"{len(rows)} < {MIN_QUERIES} total queries")
+    if len(rows) < min_queries:
+        failures.append(f"{len(rows)} < {min_queries} total queries")
     short = [r["query"] for r in rows if len(r["hard_negatives"]) != HARD_NEG_K]
     if short:
         failures.append(f"{len(short)} rows do not carry exactly {HARD_NEG_K} hard "
@@ -385,7 +390,8 @@ def main() -> int:
         return 0
 
     return build(Path(args.readings), Path(args.out),
-                 Path(args.ground_truth) if args.ground_truth else None)
+                 Path(args.ground_truth) if args.ground_truth else None,
+                 min_queries=args.min_queries)
 
 
 if __name__ == "__main__":

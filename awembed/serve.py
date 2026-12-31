@@ -19,14 +19,18 @@ import argparse
 import os
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 # Module scope, not inside the factory: FastAPI resolves handler annotations through the
 # module globals, and this file uses `from __future__ import annotations`. A `Request`
 # imported inside the function then answers 422 "missing query param request" on every
-# call while /health stays green (measured 2026-10-27, twice).
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+# call while /health stays green (measured 2026-10-27, twice). Guarded so `build_parser()`
+# and `awembed serve --help` still work when `awembed[serve]` is not installed.
+try:
+    from fastapi import FastAPI, HTTPException, Request
+    from fastapi.responses import JSONResponse
+except ImportError:
+    FastAPI = HTTPException = Request = JSONResponse = None  # type: ignore[assignment]
 
 
 def _resolve(model_dir: Path) -> tuple[Path, str]:
@@ -55,7 +59,9 @@ def _resolve(model_dir: Path) -> tuple[Path, str]:
     )
 
 
-def build_app(model_dir: Path, max_len: int, pooling: Optional[str], device: str) -> Any:
+def build_app(model_dir: Path, max_len: int, pooling: str | None, device: str) -> Any:
+    if FastAPI is None:
+        raise ImportError("fastapi is required for awembed serve")
     import numpy as np
     import onnxruntime as ort
     from transformers import AutoTokenizer
@@ -68,9 +74,9 @@ def build_app(model_dir: Path, max_len: int, pooling: Optional[str], device: str
     sess = ort.InferenceSession(str(onnx_path), providers=providers)
     names = {i.name for i in sess.get_inputs()}
     tok = AutoTokenizer.from_pretrained(str(onnx_path.parent.parent))
-    state: Dict[str, Any] = {"dim": None}
+    state: dict[str, Any] = {"dim": None}
 
-    def encode(texts: List[str]) -> List[List[float]]:
+    def encode(texts: list[str]) -> list[list[float]]:
         enc = tok(texts, padding=True, truncation=True, max_length=max_len,
                   return_tensors="np")
         feed = {n: enc[n].astype(np.int64) for n in names if n in enc}
@@ -79,7 +85,7 @@ def build_app(model_dir: Path, max_len: int, pooling: Optional[str], device: str
         if pooling == "mean":
             vec = (hidden * mask).sum(1) / np.clip(mask.sum(1), 1.0, None)
         else:
-            idx = enc["attention_mask"].sum(1) - 1
+            idx = np.clip(enc["attention_mask"].sum(1) - 1, 0, max(0, hidden.shape[1] - 1))
             vec = hidden[np.arange(hidden.shape[0]), idx]
         vec = vec / np.clip(np.linalg.norm(vec, axis=1, keepdims=True), 1e-12, None)
         state["dim"] = int(vec.shape[1])
@@ -88,7 +94,7 @@ def build_app(model_dir: Path, max_len: int, pooling: Optional[str], device: str
     app = FastAPI()
 
     @app.get("/health")
-    def health() -> Dict[str, Any]:
+    def health() -> dict[str, Any]:
         return {"status": "healthy", "service": "awembed-serve",
                 "model": onnx_path.name, "providers": sess.get_providers(),
                 "pooling": pooling, "dim": state["dim"]}
@@ -96,8 +102,15 @@ def build_app(model_dir: Path, max_len: int, pooling: Optional[str], device: str
     @app.post("/v1/embeddings")
     async def embeddings(request: Request) -> JSONResponse:
         body = await request.json()
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="request body must be a JSON object")
         raw = body.get("input")
-        texts = [raw] if isinstance(raw, str) else list(raw or [])
+        if isinstance(raw, str):
+            texts = [raw]
+        elif isinstance(raw, list):
+            texts = raw
+        else:
+            texts = []
         if not texts:
             raise HTTPException(status_code=400, detail="input is required")
         vecs = encode([str(t) for t in texts])
@@ -129,10 +142,10 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        import uvicorn  # noqa: F401
+        import uvicorn
         app = build_app(Path(args.model_dir), args.max_len, args.pooling, args.device)
     except ImportError as exc:
         print(f'awembed serve needs the serve extra: pip install "awembed[serve]" ({exc})',
@@ -141,7 +154,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     except Exception as exc:  # noqa: BLE001 - a lane that cannot load is exit 2, not a crash
         print(f"could not load {args.model_dir}: {exc}", file=sys.stderr)
         return 2
-    import uvicorn
 
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
     return 0

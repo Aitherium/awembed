@@ -19,7 +19,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import sys
-from typing import Sequence
+from collections.abc import Sequence
 
 STAGES = {
     "corpus": ("awembed.corpus", "build the training corpus from a repository"),
@@ -37,7 +37,7 @@ PIPELINE = ("capture", "distill", "quantize", "eval")
 def _dispatch(stage: str, rest: Sequence[str]) -> int:
     modname, _ = STAGES[stage]
     mod = importlib.import_module(modname)
-    argv0 = sys.argv[0]
+    saved_argv = sys.argv
     sys.argv = [f"awembed {stage}", *rest]
     try:
         return int(mod.main() or 0)
@@ -50,7 +50,7 @@ def _dispatch(stage: str, rest: Sequence[str]) -> int:
             return 1
         return 0
     finally:
-        sys.argv[0] = argv0
+        sys.argv = saved_argv
 
 
 def _run(rest: Sequence[str]) -> int:

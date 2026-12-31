@@ -32,14 +32,19 @@ import tempfile
 import time
 from pathlib import Path
 
-import torch
-import torch.nn.functional as nnf
-
 STUDENT_ID = "Qwen/Qwen3-Embedding-0.6B"
 
 
 def _log(msg: str) -> None:
     print(f"[distill] {msg}", flush=True)
+
+
+def _default_device() -> str:
+    try:
+        import torch
+    except ImportError:
+        return "cpu"
+    return "cuda" if torch.cuda.is_available() else "cpu"
 
 
 def load_pairs(out: Path, split: str) -> list[dict]:
@@ -66,6 +71,9 @@ def batches(rows: list[dict], batch: int, seed: int, epoch: int):
 
 def distill_loss(q, pos, negs, t_pos, t_negs, temp: float, margin_w: float):
     """q [B,d], pos [B,d], negs [B,K,d], all L2-normalized; t_* teacher cosines."""
+    import torch
+    import torch.nn.functional as nnf
+
     n_b, n_k, d = negs.shape
     docs = torch.cat([pos, negs.reshape(n_b * n_k, d)], 0)   # [B + B*K, d]
     logits = (q @ docs.T) / temp
@@ -77,6 +85,8 @@ def distill_loss(q, pos, negs, t_pos, t_negs, temp: float, margin_w: float):
 
 
 def _embed_grad(tok, model, texts, max_len, device, prefix=""):
+    import torch.nn.functional as nnf
+
     enc = tok([prefix + t for t in texts], padding=True, truncation=True,
               max_length=max_len, return_tensors="pt").to(device)
     h = model(**enc).last_hidden_state
@@ -86,6 +96,8 @@ def _embed_grad(tok, model, texts, max_len, device, prefix=""):
 def train(out: Path, student: str, seed: int, epochs: int, batch: int, lr: float,
           max_len: int, temp: float, margin_w: float, device: str,
           max_steps: int = 0, log_every: int = 10):
+    import torch
+
     torch.manual_seed(seed)
     random.seed(seed)
     rows = load_pairs(out, "train")
@@ -165,6 +177,8 @@ def pool_last_token(hidden, attention_mask):
     """Qwen3-Embedding pools the LAST token. With left padding that is column -1
     for every row; with right padding fall back to each row's last attended
     index, so the contract holds under either tokenizer setting."""
+    import torch
+
     if bool(attention_mask[:, -1].all()):
         return hidden[:, -1]
     idx = attention_mask.sum(1) - 1
@@ -173,6 +187,9 @@ def pool_last_token(hidden, attention_mask):
 
 def encode_texts(tok, model, texts, max_len, batch, device, prefix=""):
     """No-grad, L2-normalized embeddings on CPU, in input order."""
+    import torch
+    import torch.nn.functional as nnf
+
     out = []
     model.eval()
     for i in range(0, len(texts), batch):
@@ -188,11 +205,15 @@ def tiny_student(tmp):
     """A REAL tokenizer + a 2-layer Qwen3 the size of a thumbnail, saved to
     `tmp` in the exact layout save_pretrained produces — so --self-test
     exercises the same load/pool/encode path as the 0.6B model, offline."""
+    import torch
     from tokenizers import Tokenizer, models, pre_tokenizers
     from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3Model
     vocab = {"[PAD]": 0, "[UNK]": 1, "[EOS]": 2}
-    for w in ("where is thing summary of neg the code live handled instruct given "
-              "a search question retrieve directory that answers it query").split():
+    for w in [
+        "where", "is", "thing", "summary", "of", "neg", "the", "code", "live", "handled",
+        "instruct", "given", "a", "search", "question", "retrieve", "directory", "that",
+        "answers", "it", "query",
+    ]:
         vocab.setdefault(w, len(vocab))
     for k in range(64):
         vocab.setdefault(str(k), len(vocab))
@@ -231,6 +252,8 @@ def save_and_gate(out: Path, tok, model, history: list[dict], cfg: dict) -> int:
 
 def _self_test() -> int:
     """The identical train/save/gate path on a thumbnail Qwen3, CPU, offline."""
+    import torch
+
     with tempfile.TemporaryDirectory() as td:
         tdp = Path(td)
         tiny = tiny_student(tdp / "tiny")
@@ -280,7 +303,7 @@ def main() -> int:
     ap.add_argument("--temp", type=float, default=0.05)
     ap.add_argument("--margin-weight", type=float, default=1.0)
     ap.add_argument("--max-steps", type=int, default=0, help="0 = full schedule")
-    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--device", default=_default_device())
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     if args.self_test:

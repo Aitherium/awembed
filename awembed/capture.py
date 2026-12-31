@@ -244,6 +244,7 @@ def load_corpus(path: Path) -> list[dict]:
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
             if line.strip()]
     bad = [i for i, r in enumerate(rows) if any(k not in r for k in REQUIRED)
+           or not r["hard_negatives"]
            or len(r["hard_negative_summaries"]) != len(r["hard_negatives"])
            or not all(r["hard_negative_summaries"])]
     if bad:
@@ -295,9 +296,10 @@ def run(corpus_path: Path, out: Path, seed: int, teacher, shard: int) -> int:
         raise SystemExit(f"[FAIL] {n_bad} rows have non-finite / out-of-range teacher scores")
     os.replace(tmp, pairs)
 
-    mean_margin = float(np.mean(margins))
+    measured_dim = int(q_vecs.shape[1]) if q_vecs.ndim == 2 and q_vecs.shape[0] > 0 else DIM
+    mean_margin = float(np.mean(margins)) if margins else 0.0
     manifest = {
-        "stage": "capture", "dim": DIM, "seed": seed,
+        "stage": "capture", "dim": measured_dim, "seed": seed,
         "n_rows": len(rows), "n_queries": len(queries), "n_docs": len(docs),
         "corpus": corpus_path.name, "corpus_sha256": _file_sha(corpus_path),
         "query_model": QUERY_MODEL, "doc_model": DOC_MODEL,

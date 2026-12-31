@@ -27,12 +27,13 @@ import logging
 import os
 import threading
 import time
+from typing import Any
 
-import torch
-import uvicorn
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
-from transformers import AutoModel
+try:
+    from fastapi import FastAPI, HTTPException, Request
+    from fastapi.responses import JSONResponse
+except ImportError:
+    FastAPI = HTTPException = Request = JSONResponse = None  # type: ignore[assignment]
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("nv-embed")
@@ -45,7 +46,7 @@ DEFAULT_MAX_LEN = int(os.environ.get("NV_EMBED_MAX_LEN", "1024"))
 # Served dtype. The checkpoint is stored F16 (304 tensors, 14.62 GiB, measured
 # 2026-09-02), so float16 is the no-cast choice; see load_model() for why the
 # cast has to be applied explicitly at all.
-DTYPE = getattr(torch, os.environ.get("NV_EMBED_DTYPE", "float16"))
+DTYPE_NAME = os.environ.get("NV_EMBED_DTYPE", "float16")
 # Hard ceiling on per-request max_length. Spark runs ~1-8 GB free once the model is
 # resident; a 4096-token x batch-4 activation spike CUDA-OOMed and KILLED the process
 # on first deploy (2026-07-28). 1024 tokens x batch 2 spikes <1.5 GB and matches the
@@ -56,15 +57,24 @@ QUERY_INSTRUCTION = os.environ.get(
     "Instruct: Given a question, retrieve passages that answer the question\nQuery: ",
 )
 
-app = FastAPI(title="nv-embed-v2")
-state = {"model": None, "loaded": False, "error": None}
+state: dict[str, Any] = {"model": None, "loaded": False, "error": None}
 gpu_lock = threading.Lock()
+
+
+def _resolve_dtype():
+    import torch
+
+    return getattr(torch, DTYPE_NAME)
 
 
 def load_model():
     try:
+        import torch
+        from transformers import AutoModel
+
         t0 = time.time()
-        log.info("loading %s rev=%s (%s, cuda)...", MODEL_ID, REVISION, DTYPE)
+        dtype = _resolve_dtype()
+        log.info("loading %s rev=%s (%s, cuda)...", MODEL_ID, REVISION, dtype)
         # device_map loads shards straight to GPU. The naive from_pretrained + .to("cuda")
         # path peaks at ~2x weights (CPU copy + GPU copy = ~32 GB transient) — on spark's
         # unified memory that OOMed the reload twice on 2026-07-28.
@@ -74,13 +84,17 @@ def load_model():
         # (measured 2026-09-02 on a CPU load: dtypes {fp16: 14, fp32: 290}). On the
         # Spark's 128 GB that merely wasted memory; on a 24 GB A10 it OOMed at 21.4
         # GiB three runs in a row, in fp16 and bf16 alike, and looked like a load-path
-        # transient. The explicit .to(DTYPE) is the fix; it belongs on BOTH paths so
+        # transient. The explicit .to(dtype) is the fix; it belongs on BOTH paths so
         # the served dtype is the declared one everywhere.
-        common = dict(trust_remote_code=True, revision=REVISION, torch_dtype=DTYPE,
-                      low_cpu_mem_usage=True)
+        common = {
+            "trust_remote_code": True,
+            "revision": REVISION,
+            "torch_dtype": dtype,
+            "low_cpu_mem_usage": True,
+        }
         try:
             model = AutoModel.from_pretrained(MODEL_ID, device_map={"": 0}, **common)
-            model = model.to(DTYPE)
+            model = model.to(dtype)
         except torch.OutOfMemoryError as oom:
             # Direct-to-GPU cannot fit the fp32-built backbone on a 24 GB card. Stage
             # through host RAM: build + cast there (fp32 transient lives in RAM), then
@@ -88,45 +102,20 @@ def load_model():
             # (measured: load+cast 8s, to(cuda) 3s, allocated == peak == 14.62 GiB).
             log.warning("direct GPU load OOMed (%s); staging through host RAM", oom)
             torch.cuda.empty_cache()
-            model = AutoModel.from_pretrained(MODEL_ID, **common).to(DTYPE).to("cuda:0")
+            model = AutoModel.from_pretrained(MODEL_ID, **common).to(dtype).to("cuda:0")
         model.eval()
         state["model"] = model
         state["loaded"] = True
         log.info("model loaded in %.1fs — LICENSE CC-BY-NC-4.0, INTERNAL USE ONLY",
                  time.time() - t0)
-    except Exception as e:  # startup failure must be visible, not swallowed
+    except Exception as e:
         state["error"] = repr(e)
         log.exception("model load FAILED")
 
 
-@app.on_event("startup")
-def _startup():
-    threading.Thread(target=load_model, daemon=True).start()
-
-
-@app.get("/health")
-def health():
-    if state["loaded"]:
-        return {"status": "ok", "model": MODEL_ID, "license": "CC-BY-NC-4.0 internal-only"}
-    code = 500 if state["error"] else 503
-    return JSONResponse({"status": "loading", "error": state["error"]}, status_code=code)
-
-
-@app.get("/v1/models")
-def models():
-    now = int(time.time())
-    return {
-        "object": "list",
-        "data": [
-            {"id": "nv-embed-v2", "object": "model", "owned_by": "nvidia", "created": now,
-             "root": MODEL_ID, "license": "CC-BY-NC-4.0", "internal_only": True},
-            {"id": "nv-embed-v2-query", "object": "model", "owned_by": "nvidia", "created": now,
-             "root": MODEL_ID, "license": "CC-BY-NC-4.0", "internal_only": True},
-        ],
-    }
-
-
 def _encode(texts, instruction, max_length):
+    import torch
+
     model = state["model"]
     out = []
     with gpu_lock, torch.no_grad():
@@ -136,43 +125,85 @@ def _encode(texts, instruction, max_length):
                                    max_length=max_length)
                 emb = torch.nn.functional.normalize(emb.float(), p=2, dim=1)
                 out.extend(emb.cpu().tolist())
-        except torch.cuda.OutOfMemoryError:
+        except torch.cuda.OutOfMemoryError as exc:
             torch.cuda.empty_cache()
             log.error("CUDA OOM encoding %d texts at max_length=%d", len(texts), max_length)
-            raise HTTPException(status_code=507, detail="CUDA OOM — reduce batch or max_length")
+            if HTTPException is not None:
+                raise HTTPException(
+                    status_code=507, detail="CUDA OOM — reduce batch or max_length"
+                ) from exc
+            raise
     return out
 
 
-@app.post("/v1/embeddings")
-async def embeddings(req: Request):
-    body = await req.json()
-    if not state["loaded"]:
-        raise HTTPException(status_code=503, detail="model still loading")
-    texts = body.get("input")
-    if isinstance(texts, str):
-        texts = [texts]
-    if not isinstance(texts, list) or not texts or not all(isinstance(t, str) for t in texts):
-        raise HTTPException(status_code=400,
-                            detail="input must be a non-empty string or list of strings")
-    if len(texts) > 256:
-        raise HTTPException(status_code=400, detail="max 256 inputs per request")
-    model_name = body.get("model", "nv-embed-v2")
-    if model_name not in ("nv-embed-v2", "nv-embed-v2-query"):
-        raise HTTPException(status_code=404, detail=f"unknown model {model_name!r}")
-    instruction = body.get("instruction")
-    if instruction is None:
-        instruction = QUERY_INSTRUCTION if model_name == "nv-embed-v2-query" else ""
-    max_length = min(max(int(body.get("max_length", DEFAULT_MAX_LEN)), 128), MAX_LEN_CLAMP)
+def _build_app() -> Any:
+    if FastAPI is None:
+        return None
+    from contextlib import asynccontextmanager
 
-    t0 = time.time()
-    vecs = await asyncio.to_thread(_encode, texts, instruction, max_length)
-    log.info("encoded %d texts in %.2fs (model=%s)", len(texts), time.time() - t0, model_name)
-    return {
-        "object": "list",
-        "data": [{"object": "embedding", "index": i, "embedding": v} for i, v in enumerate(vecs)],
-        "model": model_name,
-        "usage": {"prompt_tokens": 0, "total_tokens": 0},
-    }
+    @asynccontextmanager
+    async def _lifespan(_fastapi_app: Any):
+        threading.Thread(target=load_model, daemon=True).start()
+        yield
+
+    _app = FastAPI(title="nv-embed-v2", lifespan=_lifespan)
+
+    @_app.get("/health")
+    def health():
+        if state["loaded"]:
+            return {"status": "ok", "model": MODEL_ID, "license": "CC-BY-NC-4.0 internal-only"}
+        code = 500 if state["error"] else 503
+        return JSONResponse({"status": "loading", "error": state["error"]}, status_code=code)
+
+    @_app.get("/v1/models")
+    def models():
+        now = int(time.time())
+        return {
+            "object": "list",
+            "data": [
+                {"id": "nv-embed-v2", "object": "model", "owned_by": "nvidia", "created": now,
+                 "root": MODEL_ID, "license": "CC-BY-NC-4.0", "internal_only": True},
+                {"id": "nv-embed-v2-query", "object": "model", "owned_by": "nvidia", "created": now,
+                 "root": MODEL_ID, "license": "CC-BY-NC-4.0", "internal_only": True},
+            ],
+        }
+
+    @_app.post("/v1/embeddings")
+    async def embeddings(req: Request):
+        body = await req.json()
+        if not state["loaded"]:
+            raise HTTPException(status_code=503, detail="model still loading")
+        texts = body.get("input")
+        if isinstance(texts, str):
+            texts = [texts]
+        if not isinstance(texts, list) or not texts or not all(isinstance(t, str) for t in texts):
+            raise HTTPException(status_code=400,
+                                detail="input must be a non-empty string or list of strings")
+        if len(texts) > 256:
+            raise HTTPException(status_code=400, detail="max 256 inputs per request")
+        model_name = body.get("model", "nv-embed-v2")
+        if model_name not in ("nv-embed-v2", "nv-embed-v2-query"):
+            raise HTTPException(status_code=404, detail=f"unknown model {model_name!r}")
+        instruction = body.get("instruction")
+        if instruction is None:
+            instruction = QUERY_INSTRUCTION if model_name == "nv-embed-v2-query" else ""
+        max_length = min(max(int(body.get("max_length", DEFAULT_MAX_LEN)), 128), MAX_LEN_CLAMP)
+
+        t0 = time.time()
+        vecs = await asyncio.to_thread(_encode, texts, instruction, max_length)
+        log.info("encoded %d texts in %.2fs (model=%s)", len(texts), time.time() - t0, model_name)
+        return {
+            "object": "list",
+            "data": [{"object": "embedding", "index": i, "embedding": v}
+                     for i, v in enumerate(vecs)],
+            "model": model_name,
+            "usage": {"prompt_tokens": 0, "total_tokens": 0},
+        }
+
+    return _app
+
+
+app = _build_app()
 
 
 def _self_test() -> int:
@@ -186,6 +217,8 @@ def _self_test() -> int:
     change fails.
     """
     import math
+
+    import torch
 
     class _Stub:
         def encode(self, texts, instruction, max_length):
@@ -218,6 +251,10 @@ def main() -> int:
     args = ap.parse_args()
     if args.self_test:
         return _self_test()
+    if app is None:
+        raise SystemExit('awembed teacher needs the teacher extra: pip install "awembed[teacher]"')
+    import uvicorn
+
     uvicorn.run(app, host="0.0.0.0", port=args.port)
     return 0
 
